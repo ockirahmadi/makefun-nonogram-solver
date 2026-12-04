@@ -17,9 +17,10 @@
 //      line.
 //   4. All work is bounded by a deterministic counter of line solves (never
 //      by the wall clock), so two runs write byte-identical outputs. Work
-//      is budgeted per instance by size, and a puzzle probing leaves almost
-//      untouched is cut off early, so one hard instance cannot eat the
-//      whole run's budget.
+//      is budgeted per instance by size: the four large puzzles share the
+//      run's budget fairly (140k each), and a large puzzle propagation
+//      leaves almost untouched skips the full probe (it costs ~115k and
+//      settles almost nothing) so its whole share goes to searching.
 //   5. A puzzle left unsolved when its budget runs out is still answered
 //      in the stated format (unknown cells written empty), so every
 //      instance is always answered.
@@ -443,13 +444,16 @@ function unknownInLine(grid, W, isRow, index) {
  * already probed by the caller, so it only needs propagation. Probing runs
  * at depth 0 and 1, where it still collapses whole regions; deeper nodes
  * propagate only, so a probing-dead puzzle cannot burn its budget on
- * repeated full probe passes. Returns a solved grid, or null when this
- * subtree is exhausted or the work budget ran out.
+ * repeated full probe passes. `allowProbe` is false for a large
+ * propagation-dead puzzle, where a full probe costs far more than it
+ * settles: those nodes propagate only, so the work goes to searching.
+ * Returns a solved grid, or null when this subtree is exhausted or the
+ * work budget ran out.
  */
-function search(puzzle, grid, depth, preProbed) {
+function search(puzzle, grid, depth, preProbed, allowProbe = true) {
   const { width: W, height: H, rows, cols } = puzzle;
   const g = grid.slice();
-  const status = preProbed || depth > 1 ? propagate(puzzle, g) : probe(puzzle, g);
+  const status = !allowProbe || preProbed || depth > 1 ? propagate(puzzle, g) : probe(puzzle, g);
   if (status === 'solved') return g;
   if (status !== 'stuck') return null;
 
@@ -482,7 +486,7 @@ function search(puzzle, grid, depth, preProbed) {
     for (const starts of best.placements) {
       const child = g.slice();
       applyPlacement(child, W, best.isRow, best.index, starts, best.isRow ? rows[best.index] : cols[best.index]);
-      const solved = search(puzzle, child, depth + 1, false);
+      const solved = search(puzzle, child, depth + 1, false, allowProbe);
       if (solved) return solved;
       if (work > workLimit) return null;
     }
@@ -526,7 +530,7 @@ function search(puzzle, grid, depth, preProbed) {
   for (const v of [FILLED, EMPTY]) {
     const child = g.slice();
     child[cell] = v;
-    const solved = search(puzzle, child, depth + 1, false);
+    const solved = search(puzzle, child, depth + 1, false, allowProbe);
     if (solved) return solved;
     if (work > workLimit) return null;
   }
@@ -567,21 +571,23 @@ function sampleProbe(puzzle, grid) {
 
 /**
  * Solve one puzzle; always returns a grid (unsolved cells as EMPTY).
- * The per-instance budget is set from the puzzle's size. For a large
- * puzzle, probing is first sampled on a spread of unknown cells: if the
- * sample yields nothing, the puzzle is propagation-dead, the full probe
- * is skipped and only a little search is spent, so one hard instance
- * cannot eat the run's budget.
+ * The per-instance budget is set from the puzzle's size. The four large
+ * (60-70) puzzles share the run's budget fairly: each gets up to 140k
+ * line solves, so the first hard instance cannot starve the later ones
+ * (the small and mid puzzles settle for far less). For a large puzzle
+ * that propagation leaves almost untouched, the full probe is skipped:
+ * it costs ~115k line solves and settles only a few dozen cells, and
+ * probing inside the search is off too, so the whole budget goes to
+ * searching instead of to probes that move nothing.
  */
 function solvePuzzle(puzzle, index, total) {
   const cells = puzzle.width * puzzle.height;
   const maxSide = Math.max(puzzle.width, puzzle.height);
-  const startWork = work;
   // This instance's budget: its size cap, but never more than the run's
   // remaining budget minus a reserve for the instances still to come, so
   // an early hard puzzle cannot starve the later ones.
   const reserve = 25000 * (total - 1 - index);
-  const cap = maxSide <= 30 ? 60000 : 200000;
+  const cap = maxSide <= 30 ? 60000 : maxSide <= 50 ? 200000 : 140000;
   workLimit = Math.min(TOTAL_WORK_BUDGET - reserve, work + cap);
   const grid = new Int8Array(cells);
   const g = grid.slice();
@@ -590,24 +596,18 @@ function solvePuzzle(puzzle, index, total) {
     if (st === 'solved') return g;
     if (st === 'budget') return g;
     if (countUnknown(g) > 0.9 * cells) {
+      // Propagation-dead: a cheap sample first (it can still solve), then
+      // straight to search with the full budget and no probing.
       const sample = sampleProbe(puzzle, g);
       if (sample === 'solved') return g;
-      if (sample === 'none') {
-        workLimit = Math.min(workLimit, startWork + 15000);
-        const solved = search(puzzle, g, 0, true);
-        return solved ?? g;
-      }
-      // The sample found a deduction: fall through to the full probe.
+      const solved = search(puzzle, g, 0, true, false);
+      return solved ?? g;
     }
+    // Not propagation-dead: the full probe may still help; fall through.
   }
   const rootStatus = probe(puzzle, g);
   if (rootStatus === 'solved') return g;
   if (rootStatus === 'budget') return g;
-  if (rootStatus === 'stuck' && countUnknown(g) > 0.9 * cells) {
-    // Propagation-dead: line solving and probing settle almost nothing.
-    // Spend only a little search on it and move on.
-    workLimit = Math.min(workLimit, startWork + 40000);
-  }
   const solved = search(puzzle, g, 0, true);
   if (solved) return solved;
   // Best effort: the probed grid with unknowns written empty.
