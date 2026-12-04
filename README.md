@@ -1,3 +1,7 @@
+[![make.fun](https://make.fun/badge/nonogram-solver-01-run-20261202.svg)](https://make.fun/bounty/nonogram-solver-01-run-20261202)
+[![rank](https://make.fun/badge/nonogram-solver-01-run-20261202/ockirahmadi/makefun-nonogram-solver/rank.svg)](https://make.fun/bounty/nonogram-solver-01-run-20261202)
+[![reward](https://make.fun/badge/nonogram-solver-01-run-20261202/ockirahmadi/makefun-nonogram-solver/reward.svg)](https://make.fun/bounty/nonogram-solver-01-run-20261202)
+
 # Nonogram solver — make.fun entry
 
 A nonogram (paint-by-numbers) solver written from scratch in plain
