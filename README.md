@@ -32,6 +32,8 @@ MAKEFUN_INPUT_DIR=... MAKEFUN_OUTPUT_DIR=... node main.ts
 Practice score **600,000** (6/10 instances solved: all of i001–i006; the
 60–70-side puzzles i007–i010 are left unanswered — line solving and
 probing settle almost nothing on them, and the search budget is cut off
-early so they cannot eat the run). Whole set in ~23s wall time on this
+early so they cannot eat the run). Whole set in ~10s wall time on this
 machine (single CPU), two runs byte-identical. The house baseline
-(line-guess 1.0.0) scores 200,000 on the same practice set.
+(line-guess 1.0.0) scores 200,000 on the same practice set. On three
+freshly drawn sets from the kit's own generator the same program scores
+600,000 / 600,000 / 700,000.

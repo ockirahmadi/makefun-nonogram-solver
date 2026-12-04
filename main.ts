@@ -37,11 +37,13 @@ const EMPTY = 2;
 
 // Work budget (counted in line solves) for the whole run, and the per-size
 // budgets for one instance. Calibrated locally so the 10-instance set stays
-// well inside 60s on 1 CPU.
-const TOTAL_WORK_BUDGET = 1200000;
+// well inside 60s on 1 CPU: the observed rate is ~20k line solves a
+// second, so the whole run is capped near 650k (about 30s worst case).
+const TOTAL_WORK_BUDGET = 650000;
 
 let work = 0; // line solves spent in this run
 let workLimit = TOTAL_WORK_BUDGET; // line solves allowed for the current instance
+let propChanged = 0; // cells the last propagate() call changed (for probing)
 
 /** Parse puzzle.txt: "<W> <H>", then H row clues, then W column clues. "0" = []. */
 function parsePuzzle(text) {
@@ -208,6 +210,7 @@ function propagate(puzzle, grid, seedRows, seedCols) {
   const colOut = scratch.colOut.subarray(0, H);
   const rowDirty = seedRows ?? new Uint8Array(H).fill(1);
   const colDirty = seedCols ?? new Uint8Array(W).fill(1);
+  propChanged = 0;
   for (let more = true; more; ) {
     more = false;
     for (let y = 0; y < H; y++) {
@@ -224,6 +227,7 @@ function propagate(puzzle, grid, seedRows, seedCols) {
       for (let x = 0; x < W; x++) {
         if (rowOut[x] !== rowBuf[x]) {
           grid[y * W + x] = rowOut[x];
+          propChanged++;
           colDirty[x] = 1;
           more = true;
         }
@@ -243,17 +247,51 @@ function propagate(puzzle, grid, seedRows, seedCols) {
       for (let y = 0; y < H; y++) {
         if (colOut[y] !== colBuf[y]) {
           grid[y * W + x] = colOut[y];
+          propChanged++;
           rowDirty[y] = 1;
           more = true;
         }
       }
     }
   }
+  // A grid with no unknown cell left is solved only if every line still
+  // fits its clue: a full line is skipped by the passes above, so a cell a
+  // column forced can leave a row (or the reverse) full but wrong, and
+  // only an explicit check catches it. Without this, the search returns
+  // full grids that break clues as if they were solutions.
   for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) return 'stuck';
-  return 'solved';
+  return verifyGrid(puzzle, grid) ? 'solved' : 'contradiction';
 }
 
-/** Line solving with one cell set, on a copy: the copy and its status. */
+/** Whether a full grid satisfies every row's and every column's clue. */
+function verifyGrid(puzzle, grid) {
+  const { width: W, height: H, rows, cols } = puzzle;
+  const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+  const lineClue = (cells) => {
+    const out = [];
+    let run = 0;
+    for (const c of cells) {
+      if (c === FILLED) run++;
+      else if (run > 0) {
+        out.push(run);
+        run = 0;
+      }
+    }
+    if (run > 0) out.push(run);
+    return out;
+  };
+  for (let y = 0; y < H; y++) {
+    if (!same(lineClue(grid.subarray(y * W, (y + 1) * W)), rows[y])) return false;
+  }
+  const col = new Array(H);
+  for (let x = 0; x < W; x++) {
+    for (let y = 0; y < H; y++) col[y] = grid[y * W + x];
+    if (!same(lineClue(col), cols[x])) return false;
+  }
+  return true;
+}
+
+/** Line solving with one cell set, on a copy: the copy, its status and how many cells its propagation changed. */
 function trial(puzzle, grid, cell, value) {
   const { width: W, height: H } = puzzle;
   const g = grid.slice();
@@ -263,7 +301,7 @@ function trial(puzzle, grid, cell, value) {
   dr[(cell / W) | 0] = 1;
   dc[cell % W] = 1;
   const status = propagate(puzzle, g, dr, dc);
-  return { grid: g, status };
+  return { grid: g, status, changed: propChanged };
 }
 
 function countUnknown(grid) {
@@ -306,10 +344,15 @@ function probe(puzzle, grid) {
         grid.set(a.grid);
         changed = true;
       } else {
-        for (let i = 0; i < grid.length; i++) {
-          if (grid[i] === UNKNOWN && a.grid[i] !== UNKNOWN && a.grid[i] === b.grid[i]) {
-            grid[i] = a.grid[i];
-            changed = true;
+        // The trials can only agree on a cell one of them set: if neither
+        // trial's propagation changed any cell, they agree nowhere (they
+        // differ at the trial cell itself) and the full scan is skipped.
+        if (a.changed > 0 || b.changed > 0) {
+          for (let i = 0; i < grid.length; i++) {
+            if (grid[i] === UNKNOWN && a.grid[i] !== UNKNOWN && a.grid[i] === b.grid[i]) {
+              grid[i] = a.grid[i];
+              changed = true;
+            }
           }
         }
         if (changed) {
@@ -491,25 +534,79 @@ function search(puzzle, grid, depth, preProbed) {
 }
 
 /**
- * Solve one puzzle; always returns a grid (unsolved cells as EMPTY).
- * The per-instance budget is set from the puzzle's size; a puzzle probing
- * leaves almost untouched is cut off early so it cannot eat the run.
+ * Sample probing: try a spread of unknown cells (about 400 of them, evenly
+ * spaced) both ways. Answers 'solved' (grid set to the solution),
+ * 'deduced' (some trial ruled a value out or both trials agreed on a
+ * cell, so a full probe is worth running) or 'none' (no trial moved
+ * anything: the puzzle is propagation-dead).
  */
-function solvePuzzle(puzzle) {
+function sampleProbe(puzzle, grid) {
+  const unknowns = [];
+  for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) unknowns.push(i);
+  const stride = Math.max(1, Math.floor(unknowns.length / 400));
+  for (let k = 0; k < unknowns.length; k += stride) {
+    const cell = unknowns[k];
+    const a = trial(puzzle, grid, cell, FILLED);
+    if (a.status === 'solved') {
+      grid.set(a.grid);
+      return 'solved';
+    }
+    const b = trial(puzzle, grid, cell, EMPTY);
+    if (b.status === 'solved') {
+      grid.set(b.grid);
+      return 'solved';
+    }
+    if (a.status === 'contradiction' || b.status === 'contradiction') return 'deduced';
+    for (let i = 0; i < grid.length; i++) {
+      if (grid[i] === UNKNOWN && a.grid[i] !== UNKNOWN && a.grid[i] === b.grid[i]) return 'deduced';
+    }
+    if (work > workLimit) return 'none';
+  }
+  return 'none';
+}
+
+/**
+ * Solve one puzzle; always returns a grid (unsolved cells as EMPTY).
+ * The per-instance budget is set from the puzzle's size. For a large
+ * puzzle, probing is first sampled on a spread of unknown cells: if the
+ * sample yields nothing, the puzzle is propagation-dead, the full probe
+ * is skipped and only a little search is spent, so one hard instance
+ * cannot eat the run's budget.
+ */
+function solvePuzzle(puzzle, index, total) {
   const cells = puzzle.width * puzzle.height;
   const maxSide = Math.max(puzzle.width, puzzle.height);
   const startWork = work;
-  workLimit = Math.min(TOTAL_WORK_BUDGET, work + (maxSide <= 30 ? 60000 : 300000));
+  // This instance's budget: its size cap, but never more than the run's
+  // remaining budget minus a reserve for the instances still to come, so
+  // an early hard puzzle cannot starve the later ones.
+  const reserve = 25000 * (total - 1 - index);
+  const cap = maxSide <= 30 ? 60000 : 200000;
+  workLimit = Math.min(TOTAL_WORK_BUDGET - reserve, work + cap);
   const grid = new Int8Array(cells);
-  // Root probing pass, to see how much the puzzle yields to propagation.
   const g = grid.slice();
+  if (maxSide > 50) {
+    const st = propagate(puzzle, g);
+    if (st === 'solved') return g;
+    if (st === 'budget') return g;
+    if (countUnknown(g) > 0.9 * cells) {
+      const sample = sampleProbe(puzzle, g);
+      if (sample === 'solved') return g;
+      if (sample === 'none') {
+        workLimit = Math.min(workLimit, startWork + 15000);
+        const solved = search(puzzle, g, 0, true);
+        return solved ?? g;
+      }
+      // The sample found a deduction: fall through to the full probe.
+    }
+  }
   const rootStatus = probe(puzzle, g);
   if (rootStatus === 'solved') return g;
   if (rootStatus === 'budget') return g;
   if (rootStatus === 'stuck' && countUnknown(g) > 0.9 * cells) {
     // Propagation-dead: line solving and probing settle almost nothing.
     // Spend only a little search on it and move on.
-    workLimit = Math.min(workLimit, startWork + 60000);
+    workLimit = Math.min(workLimit, startWork + 40000);
   }
   const solved = search(puzzle, g, 0, true);
   if (solved) return solved;
@@ -529,9 +626,11 @@ function gridText(puzzle, grid) {
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-for (const id of readdirSync(I).sort()) {
+const ids = readdirSync(I).sort();
+for (let n = 0; n < ids.length; n++) {
+  const id = ids[n];
   const puzzle = parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
-  const grid = solvePuzzle(puzzle);
+  const grid = solvePuzzle(puzzle, n, ids.length);
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), gridText(puzzle, grid));
 }
